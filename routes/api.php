@@ -84,17 +84,16 @@ Route::middleware(['auth:sanctum', 'role:admin'])->prefix('admin')->group(functi
 /* ================= MATERIALS, LIKES, COMMENTS & PROGRESS ================= */
 Route::middleware(['auth:sanctum', 'subscription.active'])->group(function () {
     Route::get('/materials', [MaterialController::class, 'index']);
+    Route::get('/materials/recommended', [MaterialController::class, 'getRecommended']); // before {material}
     Route::get('/materials/{material}', [MaterialController::class, 'show']);
     Route::get('/materials/{material}/download', [MaterialController::class, 'download'])->name('materials.download');
     Route::post('/materials/{material}/like', [MaterialController::class, 'like']);
     Route::post('/materials/{material}/comment', [MaterialController::class, 'comment']);
     Route::get('/materials/{material}/comments', [MaterialController::class, 'getComments']);
-    Route::post('/materials/{material}/progress', [MaterialController::class, 'updateProgress']);
     Route::get('/materials/{material}/stats', [MaterialController::class, 'getStats']);
-    Route::get('/materials/recommended', [MaterialController::class, 'getRecommended']);
 
-    Route::post('materials/{material}/progress', [ProgressController::class, 'update']);
-
+    // progress: single source of truth
+    Route::post('/materials/{material}/progress', [ProgressController::class, 'update']);
     Route::get('/progress', [ProgressController::class, 'index']);
     Route::get('/progress/{material}', [ProgressController::class, 'show']);
 });
