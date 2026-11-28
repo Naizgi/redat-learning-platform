@@ -27,7 +27,6 @@ class MaterialController extends Controller
                 ->withCount(['likes', 'comments'])
                 ->orderByDesc('created_at');
 
-            // Apply department filter
             if ($request->filled('department_id')) {
                 $query->where('department_id', $request->department_id);
             } elseif ($request->user() && $request->user()->department_id) {
@@ -40,12 +39,10 @@ class MaterialController extends Controller
                 ]);
             }
 
-            // ── NEW: Filter by sub-department ──
             if ($request->filled('sub_department_id')) {
                 $query->where('sub_department_id', $request->sub_department_id);
             }
 
-            // ── Apply level_id filter ──
             if ($request->filled('level_id')) {
                 $query->where('level_id', $request->level_id);
             } elseif ($request->filled('level')) {
@@ -205,48 +202,30 @@ class MaterialController extends Controller
         ]);
     }
 
-    public function stream(Material $material)
+    /**
+     * Stream a material with HTTP Range support.
+     * Fixes: video seek/resume now works (returns 206 Partial Content).
+     */
+    public function stream(Request $request, Material $material)
     {
         try {
-            \Log::info('========== STREAM DEBUG START ==========');
-            \Log::info('Material ID: ' . $material->id);
-            \Log::info('Material Title: ' . $material->title);
-            \Log::info('File name from DB: ' . $material->file_name);
-            \Log::info('File path from DB: ' . $material->file_path);
-            \Log::info('Is published: ' . ($material->is_published ? 'Yes' : 'No'));
-
             if (!$material->exists) {
-                \Log::error('Material does not exist');
                 abort(404, 'Material not found');
             }
 
             if (!$material->is_published) {
-                \Log::warning('Material not published');
                 abort(404, 'Material not available');
             }
 
             $storagePath = $this->getStoragePath($material);
-            \Log::info('Storage path from helper: ' . $storagePath);
 
-            $fullPath = storage_path('app/' . $storagePath);
-            \Log::info('Full system path: ' . $fullPath);
-            \Log::info('File exists check: ' . (file_exists($fullPath) ? 'YES' : 'NO'));
-            \Log::info('File readable: ' . (is_readable($fullPath) ? 'YES' : 'NO'));
-            \Log::info('File size: ' . (file_exists($fullPath) ? filesize($fullPath) : 'N/A'));
-
-            $storageExists = Storage::exists($storagePath);
-            \Log::info('Storage::exists result: ' . ($storageExists ? 'YES' : 'NO'));
-
-            if (!$storageExists) {
-                \Log::error('File not found in storage');
-
-                \Log::info('Searching for file by filename...');
+            if (!Storage::exists($storagePath)) {
+                // Fallback: try to find by filename in public/materials
                 $fileName = $material->file_name;
                 $files = Storage::files('public/materials');
                 $found = false;
                 foreach ($files as $file) {
                     if (str_contains($file, $fileName) || str_contains($fileName, basename($file))) {
-                        \Log::info('Found matching file: ' . $file);
                         $storagePath = $file;
                         $found = true;
                         break;
@@ -257,51 +236,84 @@ class MaterialController extends Controller
                     return response()->json([
                         'success' => false,
                         'message' => 'File not found in storage system',
-                        'debug'   => [
-                            'file_name'    => $material->file_name,
-                            'file_path'    => $material->file_path,
-                            'storage_path' => $storagePath,
-                            'full_path'    => $fullPath,
-                            'public_url'   => asset('storage/materials/' . urlencode($material->file_name))
-                        ]
                     ], 404);
                 }
             }
 
             $material->increment('views_count');
 
-            try {
-                $mimeType = Storage::mimeType($storagePath);
-                $fileSize = Storage::size($storagePath);
-                \Log::info('MIME type: ' . $mimeType);
-                \Log::info('File size: ' . $fileSize);
-            } catch (\Exception $e) {
-                \Log::error('Error getting file details: ' . $e->getMessage());
-                $mimeType = 'video/mp4';
-                $fileSize = Storage::size($storagePath);
+            $absolutePath = Storage::path($storagePath);
+            $fileSize     = Storage::size($storagePath);
+            $mimeType     = $this->getVideoContentType($material->file_name ?: $storagePath);
+
+            if (!$mimeType) {
+                try { $mimeType = Storage::mimeType($storagePath); }
+                catch (\Throwable $e) { $mimeType = 'application/octet-stream'; }
             }
 
+            // Parse Range header
+            $start  = 0;
+            $end    = $fileSize - 1;
+            $status = 200;
+
+            $rangeHeader = $request->header('Range');
+            if ($rangeHeader && preg_match('/bytes=(\d*)-(\d*)/', $rangeHeader, $m)) {
+                $start = $m[1] !== '' ? (int) $m[1] : 0;
+                $end   = $m[2] !== '' ? (int) $m[2] : $fileSize - 1;
+
+                if ($start > $end || $start >= $fileSize) {
+                    return response('', 416)->withHeaders([
+                        'Content-Range' => "bytes */{$fileSize}",
+                    ]);
+                }
+
+                $end = min($end, $fileSize - 1);
+                $status = 206;
+            }
+
+            $length = $end - $start + 1;
+
             $headers = [
-                'Content-Type'                 => $mimeType,
-                'Content-Length'               => $fileSize,
-                'Accept-Ranges'                => 'bytes',
-                'Cache-Control'                => 'public, max-age=31536000',
-                'Access-Control-Allow-Origin'  => '*',
-                'Access-Control-Allow-Methods' => 'GET, HEAD, OPTIONS',
-                'Access-Control-Allow-Headers' => 'Content-Type, Range',
+                'Content-Type'   => $mimeType,
+                'Accept-Ranges'  => 'bytes',
+                'Content-Length' => (string) $length,
+                'Cache-Control'  => 'public, max-age=31536000',
+                'Access-Control-Allow-Origin'   => '*',
+                'Access-Control-Allow-Methods'  => 'GET, HEAD, OPTIONS',
+                'Access-Control-Allow-Headers'  => 'Content-Type, Range, Authorization',
                 'Access-Control-Expose-Headers' => 'Content-Length, Content-Range, Accept-Ranges',
             ];
 
-            \Log::info('Headers prepared: ' . json_encode($headers));
-            \Log::info('========== STREAM DEBUG END ==========');
+            if ($status === 206) {
+                $headers['Content-Range'] = "bytes {$start}-{$end}/{$fileSize}";
+            }
 
-            return Storage::response($storagePath, null, $headers);
+            return new StreamedResponse(function () use ($absolutePath, $start, $length) {
+                $handle = fopen($absolutePath, 'rb');
+                if ($handle === false) return;
 
-        } catch (\Exception $e) {
-            \Log::error('STREAM ERROR: ' . $e->getMessage());
-            \Log::error('File: ' . $e->getFile());
-            \Log::error('Line: ' . $e->getLine());
-            \Log::error('Trace: ' . $e->getTraceAsString());
+                fseek($handle, $start);
+
+                $remaining = $length;
+                $chunkSize = 1024 * 256;
+
+                while ($remaining > 0 && !feof($handle)) {
+                    $read = min($chunkSize, $remaining);
+                    $buffer = fread($handle, $read);
+                    if ($buffer === false) break;
+                    echo $buffer;
+                    $remaining -= strlen($buffer);
+                    flush();
+                }
+
+                fclose($handle);
+            }, $status, $headers);
+
+        } catch (\Throwable $e) {
+            \Log::error('STREAM ERROR: ' . $e->getMessage(), [
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
 
             return response()->json([
                 'success' => false,
@@ -368,12 +380,6 @@ class MaterialController extends Controller
         }
 
         $material->increment('download_count');
-
-        \Log::info('Downloading file', [
-            'material_id'  => $material->id,
-            'file_name'    => $material->file_name,
-            'storage_path' => $storagePath
-        ]);
 
         return Storage::download($storagePath, $material->file_name);
     }
@@ -545,8 +551,6 @@ class MaterialController extends Controller
 
     private function getStoragePath(Material $material): string
     {
-        \Log::info('getStoragePath called for material ID: ' . $material->id);
-
         if (!empty($material->file_path)) {
             $cleanPath = ltrim($material->file_path, '/\\');
 
@@ -560,7 +564,6 @@ class MaterialController extends Controller
 
             foreach ($possiblePaths as $path) {
                 if (Storage::exists($path)) {
-                    \Log::info('Found file at path (from file_path)', ['path' => $path, 'material_id' => $material->id]);
                     return $path;
                 }
             }
@@ -577,21 +580,10 @@ class MaterialController extends Controller
 
             foreach ($possiblePaths as $path) {
                 if (Storage::exists($path)) {
-                    \Log::info('Found file by filename', ['path' => $path, 'material_id' => $material->id]);
-
-                    $publicUrl = asset('storage/materials/' . urlencode($material->file_name));
-                    \Log::info('Public URL would be', ['url' => $publicUrl, 'material_id' => $material->id]);
-
                     return $path;
                 }
             }
         }
-
-        \Log::error('Could not find file for material', [
-            'material_id' => $material->id,
-            'file_path'   => $material->file_path,
-            'file_name'   => $material->file_name
-        ]);
 
         if (!empty($material->file_path)) {
             return 'public/materials/' . basename($material->file_path);
@@ -674,23 +666,6 @@ class MaterialController extends Controller
         ]);
     }
 
-    private function isVideoBrowserCompatible($mimeType, $fileName)
-    {
-        $compatibleMimeTypes = [
-            'video/mp4',
-            'video/webm',
-            'video/ogg',
-            'video/quicktime',
-            'video/x-msvideo',
-            'video/x-matroska',
-        ];
-
-        $extension = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
-        $compatibleExtensions = ['mp4', 'webm', 'ogg', 'mov', 'avi', 'mkv'];
-
-        return in_array($mimeType, $compatibleMimeTypes) || in_array($extension, $compatibleExtensions);
-    }
-
     private function getVideoContentType($fileName)
     {
         $extension = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
@@ -705,8 +680,14 @@ class MaterialController extends Controller
             'mkv'  => 'video/x-matroska',
             'flv'  => 'video/x-flv',
             'wmv'  => 'video/x-ms-wmv',
+            'pdf'  => 'application/pdf',
+            'doc'  => 'application/msword',
+            'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'pptx' => 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+            'txt'  => 'text/plain',
+            'zip'  => 'application/zip',
         ];
 
-        return $contentTypes[$extension] ?? 'video/mp4';
+        return $contentTypes[$extension] ?? null;
     }
 }

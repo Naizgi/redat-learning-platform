@@ -2,6 +2,7 @@
 
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Storage;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Student\PaymentController;
 use App\Http\Controllers\Admin\PaymentApprovalController;
@@ -19,8 +20,8 @@ use App\Http\Controllers\Admin\AdminUserController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\Admin\LevelController;
 use App\Http\Controllers\Admin\SubDepartmentController;
-use App\Http\Controllers\Api\SettingsController;              // ← NEW
-use App\Http\Controllers\Admin\SettingsAdminController;       // ← NEW
+use App\Http\Controllers\Api\SettingsController;
+use App\Http\Controllers\Admin\SettingsAdminController;
 
 /* ================= PUBLIC ROUTES (NO AUTH REQUIRED) ================= */
 Route::get('departments', [DepartmentController::class, 'index']);
@@ -28,9 +29,7 @@ Route::get('levels', [LevelController::class, 'publicIndex']);
 Route::get('sub-departments', [SubDepartmentController::class, 'publicIndex']);
 Route::post('student/payments/submit', [PaymentController::class, 'submit']);
 Route::get('/materials/featured', [MaterialController::class, 'getFeatured']);
-
-// Public platform settings (used by Register/Login pages to read payment toggle)
-Route::get('settings/public', [SettingsController::class, 'public']);   // ← NEW
+Route::get('settings/public', [SettingsController::class, 'public']);
 
 Route::get('/materials/{material}/stream', [MaterialController::class, 'stream'])->name('materials.stream');
 Route::get('/video/stream/{filename}', [VideoController::class, 'stream'])->name('video.stream');
@@ -78,8 +77,8 @@ Route::middleware(['auth:sanctum', 'role:admin'])->prefix('admin')->group(functi
 
 /* ================= ADMIN — PLATFORM SETTINGS ================= */
 Route::middleware(['auth:sanctum', 'role:admin'])->prefix('admin')->group(function () {
-    Route::get('/settings/payment',  [SettingsAdminController::class, 'getPaymentSetting']);   // ← NEW
-    Route::post('/settings/payment', [SettingsAdminController::class, 'setPaymentSetting']);   // ← NEW
+    Route::get('/settings/payment',  [SettingsAdminController::class, 'getPaymentSetting']);
+    Route::post('/settings/payment', [SettingsAdminController::class, 'setPaymentSetting']);
 });
 
 /* ================= MATERIALS, LIKES, COMMENTS & PROGRESS ================= */
@@ -102,6 +101,27 @@ Route::middleware(['auth:sanctum', 'subscription.active'])->group(function () {
 
 /* ================= ADMIN + INSTRUCTOR — MATERIALS ================= */
 Route::middleware(['auth:sanctum', 'role:admin,instructor'])->prefix('admin')->group(function () {
+    // ── Temp upload endpoint used by MaterialManager + CreateMaterial ──
+    Route::post('materials/upload-temp', function (Request $request) {
+        $request->validate([
+            'file' => 'required|file|max:512000', // 500MB
+        ]);
+
+        $file = $request->file('file');
+        $path = $file->store('materials/temp', 'public');
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'path' => $path,
+                'name' => $file->getClientOriginalName(),
+                'size' => $file->getSize(),
+                'mime' => $file->getMimeType(),
+                'url'  => Storage::disk('public')->url($path),
+            ],
+        ]);
+    });
+
     Route::get('materials', [AdminMaterialController::class, 'index']);
     Route::post('materials', [AdminMaterialController::class, 'store']);
     Route::put('materials/{material}', [AdminMaterialController::class, 'update']);
