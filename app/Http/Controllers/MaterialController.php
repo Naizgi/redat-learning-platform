@@ -209,23 +209,18 @@ class MaterialController extends Controller
     public function stream(Request $request, Material $material)
     {
         try {
-            if (!$material->exists) {
+            if (!$material->exists || !$material->is_published) {
                 abort(404, 'Material not found');
-            }
-
-            if (!$material->is_published) {
-                abort(404, 'Material not available');
             }
 
             $storagePath = $this->getStoragePath($material);
 
             if (!Storage::exists($storagePath)) {
-                // Fallback: try to find by filename in public/materials
                 $fileName = $material->file_name;
                 $files = Storage::files('public/materials');
                 $found = false;
                 foreach ($files as $file) {
-                    if (str_contains($file, $fileName) || str_contains($fileName, basename($file))) {
+                    if ($fileName && (str_contains($file, $fileName) || str_contains($fileName, basename($file)))) {
                         $storagePath = $file;
                         $found = true;
                         break;
@@ -240,8 +235,6 @@ class MaterialController extends Controller
                 }
             }
 
-            $material->increment('views_count');
-
             $absolutePath = Storage::path($storagePath);
             $fileSize     = Storage::size($storagePath);
             $mimeType     = $this->getVideoContentType($material->file_name ?: $storagePath);
@@ -251,33 +244,44 @@ class MaterialController extends Controller
                 catch (\Throwable $e) { $mimeType = 'application/octet-stream'; }
             }
 
-            // Parse Range header
             $start  = 0;
             $end    = $fileSize - 1;
             $status = 200;
 
             $rangeHeader = $request->header('Range');
             if ($rangeHeader && preg_match('/bytes=(\d*)-(\d*)/', $rangeHeader, $m)) {
-                $start = $m[1] !== '' ? (int) $m[1] : 0;
-                $end   = $m[2] !== '' ? (int) $m[2] : $fileSize - 1;
+                if ($m[1] === '' && $m[2] !== '') {
+                    $suffix = max(1, (int) $m[2]);
+                    $start  = max(0, $fileSize - $suffix);
+                    $end    = $fileSize - 1;
+                    $status = 206;
+                } else {
+                    $start = $m[1] !== '' ? (int) $m[1] : 0;
+                    $end   = $m[2] !== '' ? (int) $m[2] : $fileSize - 1;
 
-                if ($start > $end || $start >= $fileSize) {
-                    return response('', 416)->withHeaders([
-                        'Content-Range' => "bytes */{$fileSize}",
-                    ]);
+                    if ($start > $end || $start >= $fileSize) {
+                        return response('', 416)->withHeaders([
+                            'Content-Range' => "bytes */{$fileSize}",
+                        ]);
+                    }
+
+                    $end    = min($end, $fileSize - 1);
+                    $status = 206;
                 }
+            }
 
-                $end = min($end, $fileSize - 1);
-                $status = 206;
+            // Count a view only on initial stream start (byte 0)
+            if ($start === 0) {
+                $material->increment('views_count');
             }
 
             $length = $end - $start + 1;
 
             $headers = [
-                'Content-Type'   => $mimeType,
-                'Accept-Ranges'  => 'bytes',
-                'Content-Length' => (string) $length,
-                'Cache-Control'  => 'public, max-age=31536000',
+                'Content-Type'                  => $mimeType,
+                'Accept-Ranges'                 => 'bytes',
+                'Content-Length'                => (string) $length,
+                'Cache-Control'                 => 'public, max-age=86400',
                 'Access-Control-Allow-Origin'   => '*',
                 'Access-Control-Allow-Methods'  => 'GET, HEAD, OPTIONS',
                 'Access-Control-Allow-Headers'  => 'Content-Type, Range, Authorization',
@@ -292,18 +296,24 @@ class MaterialController extends Controller
                 $handle = fopen($absolutePath, 'rb');
                 if ($handle === false) return;
 
-                fseek($handle, $start);
+                if ($start > 0) {
+                    fseek($handle, $start);
+                }
 
                 $remaining = $length;
-                $chunkSize = 1024 * 256;
+                $chunkSize = 1024 * 64; // 64 KB chunks for smoother concurrency
 
                 while ($remaining > 0 && !feof($handle)) {
+                    if (connection_aborted()) {
+                        break;
+                    }
                     $read = min($chunkSize, $remaining);
                     $buffer = fread($handle, $read);
-                    if ($buffer === false) break;
+                    if ($buffer === false || $buffer === '') break;
                     echo $buffer;
                     $remaining -= strlen($buffer);
-                    flush();
+                    @ob_flush();
+                    @flush();
                 }
 
                 fclose($handle);
