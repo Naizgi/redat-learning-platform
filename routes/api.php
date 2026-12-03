@@ -87,6 +87,11 @@ Route::middleware(['auth:sanctum', 'subscription.active'])->group(function () {
     Route::get('/materials/recommended', [MaterialController::class, 'getRecommended']); // before {material}
     Route::get('/materials/{material}', [MaterialController::class, 'show']);
     Route::get('/materials/{material}/download', [MaterialController::class, 'download'])->name('materials.download');
+
+    // ✨ PDF preview of an Office file (auto-converted at upload time)
+    Route::get('/materials/{material}/preview.pdf', [MaterialController::class, 'preview'])
+        ->name('materials.preview');
+
     Route::post('/materials/{material}/like', [MaterialController::class, 'like']);
     Route::post('/materials/{material}/comment', [MaterialController::class, 'comment']);
     Route::get('/materials/{material}/comments', [MaterialController::class, 'getComments']);

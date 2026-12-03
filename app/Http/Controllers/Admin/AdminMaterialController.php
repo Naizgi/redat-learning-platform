@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use App\Models\Material;
 use App\Models\Level;
+use App\Services\OfficeToPdfConverter;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 
@@ -96,7 +97,8 @@ class AdminMaterialController extends Controller
             if ($request->type === 'video') {
                 $rules['file'] = 'nullable|file|mimes:mp4,avi,mov,wmv,flv|max:512000';
             } else {
-                $rules['file'] = 'nullable|file|mimes:pdf,doc,docx,pptx,txt,zip|max:51200';
+                // accept more document types so .doc/.ppt/.xls don't get rejected at upload
+                $rules['file'] = 'nullable|file|mimes:pdf,doc,docx,ppt,pptx,xls,xlsx,txt,zip|max:51200';
             }
         }
 
@@ -170,7 +172,6 @@ class AdminMaterialController extends Controller
                     $data['file_name'] = $request->input('file_name') ?: basename($permanentPath);
                     $data['file_size'] = (int) $request->input('file_size', Storage::disk('public')->size($permanentPath));
                 } else {
-                    // Temp file missing — keep the path anyway (file may have been uploaded already)
                     $data['file_path'] = $tempPath;
                     $data['file_name'] = $request->input('file_name') ?: basename($tempPath);
                     $data['file_size'] = (int) $request->input('file_size', 0);
@@ -185,9 +186,12 @@ class AdminMaterialController extends Controller
 
         $material = Material::create($data);
 
+        // ✨ Convert Office documents to a PDF preview (best-effort).
+        $this->generatePreview($material);
+
         return response()->json([
             'message'  => 'Material created successfully',
-            'material' => $material->load(['department', 'subDepartment', 'level', 'createdBy']),
+            'material' => $material->fresh()->load(['department', 'subDepartment', 'level', 'createdBy']),
         ], 201);
     }
 
@@ -241,7 +245,7 @@ class AdminMaterialController extends Controller
             if ($effectiveType === 'video') {
                 $rules['file'] = 'sometimes|nullable|file|mimes:mp4,avi,mov,wmv,flv|max:512000';
             } else {
-                $rules['file'] = 'sometimes|nullable|file|mimes:pdf,doc,docx,pptx,txt,zip|max:51200';
+                $rules['file'] = 'sometimes|nullable|file|mimes:pdf,doc,docx,ppt,pptx,xls,xlsx,txt,zip|max:51200';
             }
         }
 
@@ -250,7 +254,6 @@ class AdminMaterialController extends Controller
             return response()->json(['errors' => $validator->errors()], 422);
         }
 
-        // Resolve level
         $level = $request->input('level', $material->level);
         if (empty($level) && $request->filled('level_id')) {
             $lv = Level::find($request->input('level_id'));
@@ -282,10 +285,13 @@ class AdminMaterialController extends Controller
             'is_published'      => $this->parseBool($request->input('is_published', $material->is_published), false),
         ];
 
+        $fileReplaced = false;
+
         if ($effectiveType === 'youtube') {
             if ($material->file_path && Storage::disk('public')->exists($material->file_path)) {
                 Storage::disk('public')->delete($material->file_path);
             }
+            OfficeToPdfConverter::deletePreview($material->preview_path);
 
             $youtubeUrl = $request->input('youtube_url', $material->youtube_url);
             $youtubeId  = Material::extractYoutubeId($youtubeUrl);
@@ -300,6 +306,7 @@ class AdminMaterialController extends Controller
             $data['file_path']     = null;
             $data['file_name']     = null;
             $data['file_size']     = null;
+            $data['preview_path']  = null;
             $data['duration']      = $request->input('duration', $material->duration);
         } else {
             $data['youtube_id']    = null;
@@ -307,21 +314,31 @@ class AdminMaterialController extends Controller
             $data['thumbnail_url'] = $request->input('thumbnail', $material->thumbnail_url);
 
             if ($request->hasFile('file')) {
+                // Old file + old preview go away
                 if ($material->file_path && Storage::disk('public')->exists($material->file_path)) {
                     Storage::disk('public')->delete($material->file_path);
                 }
+                OfficeToPdfConverter::deletePreview($material->preview_path);
+
                 $file = $request->file('file');
-                $data['file_path'] = $file->store('materials', 'public');
-                $data['file_name'] = $file->getClientOriginalName();
-                $data['file_size'] = $file->getSize();
+                $data['file_path']    = $file->store('materials', 'public');
+                $data['file_name']    = $file->getClientOriginalName();
+                $data['file_size']    = $file->getSize();
+                $data['preview_path'] = null; // will be regenerated
+                $fileReplaced = true;
             } elseif ($request->filled('file_path')) {
                 $tempPath = $request->input('file_path');
                 if (Storage::disk('public')->exists($tempPath)) {
+                    OfficeToPdfConverter::deletePreview($material->preview_path);
+
                     $permanentPath = 'materials/' . basename($tempPath);
                     Storage::disk('public')->move($tempPath, $permanentPath);
-                    $data['file_path'] = $permanentPath;
-                    $data['file_name'] = $request->input('file_name') ?: basename($permanentPath);
-                    $data['file_size'] = (int) $request->input('file_size', Storage::disk('public')->size($permanentPath));
+
+                    $data['file_path']    = $permanentPath;
+                    $data['file_name']    = $request->input('file_name') ?: basename($permanentPath);
+                    $data['file_size']    = (int) $request->input('file_size', Storage::disk('public')->size($permanentPath));
+                    $data['preview_path'] = null;
+                    $fileReplaced = true;
                 } else {
                     $data['file_path'] = $tempPath;
                     $data['file_name'] = $request->input('file_name') ?: basename($tempPath);
@@ -335,6 +352,11 @@ class AdminMaterialController extends Controller
         }
 
         $material->update($data);
+
+        // ✨ Regenerate the preview if the underlying file was replaced.
+        if ($fileReplaced && $material->type !== 'youtube') {
+            $this->generatePreview($material);
+        }
 
         return response()->json([
             'message'  => 'Material updated successfully',
@@ -351,6 +373,8 @@ class AdminMaterialController extends Controller
                 Storage::delete($material->file_path);
             }
         }
+
+        OfficeToPdfConverter::deletePreview($material->preview_path);
 
         $material->delete();
 
@@ -399,6 +423,39 @@ class AdminMaterialController extends Controller
     }
 
     /* ── Helpers ── */
+
+    /**
+     * Best-effort: generate a PDF preview for Office documents.
+     * Leaves preview_path untouched on failure so the original still works.
+     */
+    private function generatePreview(Material $material): void
+    {
+        try {
+            if ($material->type === 'youtube') return;
+            if (!$material->file_path || !$material->file_name) return;
+            if (!OfficeToPdfConverter::isConvertible($material->file_name)) return;
+
+            // Already have a valid preview? Reuse it.
+            if ($material->preview_path && Storage::disk('public')->exists($material->preview_path)) {
+                return;
+            }
+
+            $previewPath = OfficeToPdfConverter::convertToPreview(
+                $material->file_path,
+                $material->file_name
+            );
+
+            if ($previewPath) {
+                $material->forceFill(['preview_path' => $previewPath])->save();
+            }
+        } catch (\Throwable $e) {
+            \Log::error('Preview generation failed', [
+                'material_id' => $material->id,
+                'message'     => $e->getMessage(),
+            ]);
+            // swallow — upload should still succeed even if conversion fails
+        }
+    }
 
     private function parseBool($value, bool $default = false): bool
     {

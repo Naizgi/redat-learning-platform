@@ -71,6 +71,7 @@ class MaterialController extends Controller
             $materials->transform(function ($material) {
                 $material->file_url     = $this->getFileUrl($material);
                 $material->download_url = $this->getDownloadUrl($material);
+                $material->preview_url  = $this->getPreviewUrl($material);
                 return $material;
             });
 
@@ -130,6 +131,7 @@ class MaterialController extends Controller
                     $materials->transform(function ($material) {
                         $material->file_url     = $this->getFileUrl($material);
                         $material->download_url = $this->getDownloadUrl($material);
+                        $material->preview_url  = $this->getPreviewUrl($material);
                         return $material;
                     });
 
@@ -150,6 +152,7 @@ class MaterialController extends Controller
             $featuredMaterials->transform(function ($material) {
                 $material->file_url     = $this->getFileUrl($material);
                 $material->download_url = $this->getDownloadUrl($material);
+                $material->preview_url  = $this->getPreviewUrl($material);
                 return $material;
             });
 
@@ -194,6 +197,7 @@ class MaterialController extends Controller
 
         $material->file_url     = $this->getFileUrl($material);
         $material->download_url = $this->getDownloadUrl($material);
+        $material->preview_url  = $this->getPreviewUrl($material);
         $material->file_path    = $this->getStoragePath($material);
 
         return response()->json([
@@ -328,6 +332,109 @@ class MaterialController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'Error streaming file: ' . $e->getMessage()
+            ], 500);
+        }
+    }
+
+    /**
+     * Stream the auto-generated PDF preview (Office docs converted by
+     * App\Services\OfficeToPdfConverter at upload time).
+     *
+     * Routed as `/materials/{material}/preview.pdf` so the frontend regex
+     * `/\.pdf(\?|$)/i` matches and MaterialView.jsx renders it in pdf.js.
+     */
+    public function preview(Request $request, Material $material)
+    {
+        try {
+            $this->authorizeAccess($material);
+
+            if (empty($material->preview_path) || !Storage::disk('public')->exists($material->preview_path)) {
+                abort(404, 'Preview not available');
+            }
+
+            $absolutePath = Storage::disk('public')->path($material->preview_path);
+            $fileSize     = filesize($absolutePath);
+            $start        = 0;
+            $end          = $fileSize - 1;
+            $status       = 200;
+
+            $rangeHeader = $request->header('Range');
+            if ($rangeHeader && preg_match('/bytes=(\d*)-(\d*)/', $rangeHeader, $m)) {
+                if ($m[1] === '' && $m[2] !== '') {
+                    $suffix = max(1, (int) $m[2]);
+                    $start  = max(0, $fileSize - $suffix);
+                    $end    = $fileSize - 1;
+                    $status = 206;
+                } else {
+                    $start = $m[1] !== '' ? (int) $m[1] : 0;
+                    $end   = $m[2] !== '' ? (int) $m[2] : $fileSize - 1;
+
+                    if ($start > $end || $start >= $fileSize) {
+                        return response('', 416)->withHeaders([
+                            'Content-Range' => "bytes */{$fileSize}",
+                        ]);
+                    }
+
+                    $end    = min($end, $fileSize - 1);
+                    $status = 206;
+                }
+            }
+
+            $length = $end - $start + 1;
+
+            $headers = [
+                'Content-Type'                  => 'application/pdf',
+                'Accept-Ranges'                 => 'bytes',
+                'Content-Length'                => (string) $length,
+                'Content-Disposition'           => 'inline; filename="preview.pdf"',
+                'Cache-Control'                 => 'private, max-age=3600',
+                'Access-Control-Allow-Origin'   => '*',
+                'Access-Control-Allow-Methods'  => 'GET, HEAD, OPTIONS',
+                'Access-Control-Allow-Headers'  => 'Content-Type, Range, Authorization',
+                'Access-Control-Expose-Headers' => 'Content-Length, Content-Range, Accept-Ranges',
+            ];
+
+            if ($status === 206) {
+                $headers['Content-Range'] = "bytes {$start}-{$end}/{$fileSize}";
+            }
+
+            return new StreamedResponse(function () use ($absolutePath, $start, $length) {
+                $handle = fopen($absolutePath, 'rb');
+                if ($handle === false) return;
+
+                if ($start > 0) {
+                    fseek($handle, $start);
+                }
+
+                $remaining = $length;
+                $chunkSize = 1024 * 64;
+
+                while ($remaining > 0 && !feof($handle)) {
+                    if (connection_aborted()) {
+                        break;
+                    }
+                    $read = min($chunkSize, $remaining);
+                    $buffer = fread($handle, $read);
+                    if ($buffer === false || $buffer === '') break;
+                    echo $buffer;
+                    $remaining -= strlen($buffer);
+                    @ob_flush();
+                    @flush();
+                }
+
+                fclose($handle);
+            }, $status, $headers);
+
+        } catch (\Throwable $e) {
+            \Log::error('PREVIEW ERROR: ' . $e->getMessage(), [
+                'material_id' => $material->id ?? null,
+                'file'        => $e->getFile(),
+                'line'        => $e->getLine(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Error streaming preview: ' . $e->getMessage()
             ], 500);
         }
     }
@@ -527,6 +634,7 @@ class MaterialController extends Controller
         $materials->transform(function ($material) {
             $material->file_url     = $this->getFileUrl($material);
             $material->download_url = $this->getDownloadUrl($material);
+            $material->preview_url  = $this->getPreviewUrl($material);
             return $material;
         });
 
@@ -616,6 +724,26 @@ class MaterialController extends Controller
         return route('materials.download', ['material' => $material->id]);
     }
 
+    /**
+     * URL of the auto-generated PDF preview (Office files converted by
+     * AdminMaterialController -> OfficeToPdfConverter::convertToPreview).
+     * Returns null when no preview exists (e.g. PDFs, videos, YouTube, or
+     * uploads made before conversion was enabled).
+     *
+     * Ends in ".pdf" so MaterialView.jsx's regex `/\.pdf(\?|$)/i` matches
+     * and the page streams the preview through pdf.js.
+     */
+    private function getPreviewUrl(Material $material): ?string
+    {
+        if (empty($material->preview_path)) {
+            return null;
+        }
+        if (!Storage::disk('public')->exists($material->preview_path)) {
+            return null;
+        }
+        return route('materials.preview', ['material' => $material->id]) . '.pdf';
+    }
+
     private function getPublicUrl(Material $material): ?string
     {
         $storagePath = $this->getStoragePath($material);
@@ -667,6 +795,7 @@ class MaterialController extends Controller
         $materials->transform(function ($material) {
             $material->file_url     = $this->getFileUrl($material);
             $material->download_url = $this->getDownloadUrl($material);
+            $material->preview_url  = $this->getPreviewUrl($material);
             return $material;
         });
 
