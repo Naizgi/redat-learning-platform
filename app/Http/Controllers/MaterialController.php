@@ -7,7 +7,6 @@ use App\Models\Material;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\URL;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class MaterialController extends Controller
@@ -15,13 +14,6 @@ class MaterialController extends Controller
     public function index(Request $request)
     {
         try {
-            \Log::info('Materials index called', [
-                'department_id'     => $request->department_id,
-                'sub_department_id' => $request->sub_department_id,
-                'level_id'          => $request->level_id,
-                'user_id'           => $request->user() ? $request->user()->id : null
-            ]);
-
             $query = Material::where('is_published', true)
                 ->with(['department', 'subDepartment'])
                 ->withCount(['likes', 'comments'])
@@ -99,14 +91,7 @@ class MaterialController extends Controller
     public function getFeatured(Request $request)
     {
         try {
-            \Log::info('Featured materials requested', [
-                'ip'            => $request->ip(),
-                'user_agent'    => $request->userAgent(),
-                'public_access' => true
-            ]);
-
             $departments = \App\Models\Department::all();
-
             $featuredMaterials = collect();
 
             if ($departments->isEmpty()) {
@@ -128,13 +113,6 @@ class MaterialController extends Controller
                         ->limit(2)
                         ->get();
 
-                    $materials->transform(function ($material) {
-                        $material->file_url     = $this->getFileUrl($material);
-                        $material->download_url = $this->getDownloadUrl($material);
-                        $material->preview_url  = $this->getPreviewUrl($material);
-                        return $material;
-                    });
-
                     $featuredMaterials = $featuredMaterials->merge($materials);
                 }
 
@@ -149,14 +127,14 @@ class MaterialController extends Controller
                 }
             }
 
+            $featuredMaterials = $featuredMaterials->take(8);
+
             $featuredMaterials->transform(function ($material) {
                 $material->file_url     = $this->getFileUrl($material);
                 $material->download_url = $this->getDownloadUrl($material);
                 $material->preview_url  = $this->getPreviewUrl($material);
                 return $material;
             });
-
-            $featuredMaterials = $featuredMaterials->take(8);
 
             return response()->json([
                 'success' => true,
@@ -198,7 +176,6 @@ class MaterialController extends Controller
         $material->file_url     = $this->getFileUrl($material);
         $material->download_url = $this->getDownloadUrl($material);
         $material->preview_url  = $this->getPreviewUrl($material);
-        $material->file_path    = $this->getStoragePath($material);
 
         return response()->json([
             'success' => true,
@@ -207,45 +184,82 @@ class MaterialController extends Controller
     }
 
     /**
+     * Resolve an existing file to [disk, relativePath, absolutePath].
+     */
+    private function resolveMaterialFile(Material $material): ?array
+    {
+        $candidates = [];
+
+        if (!empty($material->file_path)) {
+            $clean = ltrim($material->file_path, '/\\');
+            $candidates[] = ['public', $clean];
+            $candidates[] = ['public', preg_replace('#^public/#', '', $clean)];
+            $candidates[] = ['public', 'materials/' . basename($clean)];
+            $candidates[] = ['local', $clean];
+            $candidates[] = ['local', 'public/' . $clean];
+            $candidates[] = ['local', 'public/materials/' . basename($clean)];
+        }
+
+        if (!empty($material->file_name)) {
+            $candidates[] = ['public', 'materials/' . $material->file_name];
+            $candidates[] = ['public', $material->file_name];
+            $candidates[] = ['local', 'public/materials/' . $material->file_name];
+            $candidates[] = ['local', 'materials/' . $material->file_name];
+        }
+
+        foreach ($candidates as [$disk, $path]) {
+            if ($path && Storage::disk($disk)->exists($path)) {
+                return [$disk, $path, Storage::disk($disk)->path($path)];
+            }
+        }
+
+        // Fallback fuzzy match on public/materials
+        if (!empty($material->file_name)) {
+            foreach (Storage::disk('public')->files('materials') as $file) {
+                if (str_contains($file, $material->file_name) || str_contains($material->file_name, basename($file))) {
+                    return ['public', $file, Storage::disk('public')->path($file)];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Stream a material with HTTP Range support.
-     * Fixes: video seek/resume now works (returns 206 Partial Content).
      */
     public function stream(Request $request, Material $material)
     {
         try {
             if (!$material->exists || !$material->is_published) {
-                abort(404, 'Material not found');
+                return response()->json(['success' => false, 'message' => 'Material not found'], 404);
             }
 
-            $storagePath = $this->getStoragePath($material);
-
-            if (!Storage::exists($storagePath)) {
-                $fileName = $material->file_name;
-                $files = Storage::files('public/materials');
-                $found = false;
-                foreach ($files as $file) {
-                    if ($fileName && (str_contains($file, $fileName) || str_contains($fileName, basename($file)))) {
-                        $storagePath = $file;
-                        $found = true;
-                        break;
-                    }
-                }
-
-                if (!$found) {
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'File not found in storage system',
-                    ], 404);
-                }
+            $resolved = $this->resolveMaterialFile($material);
+            if (!$resolved) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'File not found in storage system',
+                ], 404);
             }
 
-            $absolutePath = Storage::path($storagePath);
-            $fileSize     = Storage::size($storagePath);
-            $mimeType     = $this->getVideoContentType($material->file_name ?: $storagePath);
+            [$disk, $storagePath, $absolutePath] = $resolved;
+            $fileSize = filesize($absolutePath);
 
+            if ($fileSize === false || $fileSize === 0) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Stored file is empty (0 bytes)',
+                ], 422);
+            }
+
+            $mimeType = $this->getMimeTypeForFile($material->file_name ?: $storagePath);
             if (!$mimeType) {
-                try { $mimeType = Storage::mimeType($storagePath); }
-                catch (\Throwable $e) { $mimeType = 'application/octet-stream'; }
+                try {
+                    $mimeType = Storage::disk($disk)->mimeType($storagePath);
+                } catch (\Throwable $e) {
+                    $mimeType = 'application/octet-stream';
+                }
             }
 
             $start  = 0;
@@ -274,7 +288,6 @@ class MaterialController extends Controller
                 }
             }
 
-            // Count a view only on initial stream start (byte 0)
             if ($start === 0) {
                 $material->increment('views_count');
             }
@@ -283,9 +296,10 @@ class MaterialController extends Controller
 
             $headers = [
                 'Content-Type'                  => $mimeType,
+                'Content-Disposition'           => 'inline',
                 'Accept-Ranges'                 => 'bytes',
                 'Content-Length'                => (string) $length,
-                'Cache-Control'                 => 'public, max-age=86400',
+                'Cache-Control'                 => 'private, max-age=3600',
                 'Access-Control-Allow-Origin'   => '*',
                 'Access-Control-Allow-Methods'  => 'GET, HEAD, OPTIONS',
                 'Access-Control-Allow-Headers'  => 'Content-Type, Range, Authorization',
@@ -305,12 +319,10 @@ class MaterialController extends Controller
                 }
 
                 $remaining = $length;
-                $chunkSize = 1024 * 64; // 64 KB chunks for smoother concurrency
+                $chunkSize = 1024 * 64;
 
                 while ($remaining > 0 && !feof($handle)) {
-                    if (connection_aborted()) {
-                        break;
-                    }
+                    if (connection_aborted()) break;
                     $read = min($chunkSize, $remaining);
                     $buffer = fread($handle, $read);
                     if ($buffer === false || $buffer === '') break;
@@ -337,11 +349,7 @@ class MaterialController extends Controller
     }
 
     /**
-     * Stream the auto-generated PDF preview (Office docs converted by
-     * App\Services\OfficeToPdfConverter at upload time).
-     *
-     * Routed as `/materials/{material}/preview.pdf` so the frontend regex
-     * `/\.pdf(\?|$)/i` matches and MaterialView.jsx renders it in pdf.js.
+     * Stream the auto-generated PDF preview if available.
      */
     public function preview(Request $request, Material $material)
     {
@@ -349,7 +357,7 @@ class MaterialController extends Controller
             $this->authorizeAccess($material);
 
             if (empty($material->preview_path) || !Storage::disk('public')->exists($material->preview_path)) {
-                abort(404, 'Preview not available');
+                return response()->json(['success' => false, 'message' => 'Preview not available'], 404);
             }
 
             $absolutePath = Storage::disk('public')->path($material->preview_path);
@@ -410,9 +418,7 @@ class MaterialController extends Controller
                 $chunkSize = 1024 * 64;
 
                 while ($remaining > 0 && !feof($handle)) {
-                    if (connection_aborted()) {
-                        break;
-                    }
+                    if (connection_aborted()) break;
                     $read = min($chunkSize, $remaining);
                     $buffer = fread($handle, $read);
                     if ($buffer === false || $buffer === '') break;
@@ -474,31 +480,15 @@ class MaterialController extends Controller
     {
         $this->authorizeAccess($material);
 
-        $storagePath = $this->getStoragePath($material);
-
-        if (!Storage::exists($storagePath)) {
-            $possiblePaths = [
-                'public/materials/' . $material->file_name,
-                'materials/' . $material->file_name,
-                $material->file_name,
-                $material->file_path
-            ];
-
-            foreach ($possiblePaths as $path) {
-                if (Storage::exists($path)) {
-                    $storagePath = $path;
-                    break;
-                }
-            }
-
-            if (!Storage::exists($storagePath)) {
-                abort(404, 'File not found');
-            }
+        $resolved = $this->resolveMaterialFile($material);
+        if (!$resolved) {
+            abort(404, 'File not found');
         }
 
+        [$disk, $storagePath] = $resolved;
         $material->increment('download_count');
 
-        return Storage::download($storagePath, $material->file_name);
+        return Storage::disk($disk)->download($storagePath, $material->file_name);
     }
 
     public function like(Material $material)
@@ -657,61 +647,8 @@ class MaterialController extends Controller
         }
 
         if (!$user->isAdmin() && (int)$material->department_id !== (int)$user->department_id) {
-            \Log::warning('Department access denied', [
-                'user_id'             => $user->id,
-                'user_department'     => $user->department_id,
-                'material_department' => $material->department_id,
-                'material_id'         => $material->id
-            ]);
-            abort(403, 'You do not have access to this material. Your department: ' . $user->department_id . ', Material department: ' . $material->department_id);
+            abort(403, 'You do not have access to this material.');
         }
-    }
-
-    private function getStoragePath(Material $material): string
-    {
-        if (!empty($material->file_path)) {
-            $cleanPath = ltrim($material->file_path, '/\\');
-
-            $possiblePaths = [
-                $cleanPath,
-                'public/' . $cleanPath,
-                'storage/app/public/' . $cleanPath,
-                'materials/' . basename($cleanPath),
-                'public/materials/' . basename($cleanPath),
-            ];
-
-            foreach ($possiblePaths as $path) {
-                if (Storage::exists($path)) {
-                    return $path;
-                }
-            }
-        }
-
-        if (!empty($material->file_name)) {
-            $possiblePaths = [
-                'public/materials/' . $material->file_name,
-                'materials/' . $material->file_name,
-                'public/' . $material->file_name,
-                $material->file_name,
-                'storage/app/public/materials/' . $material->file_name,
-            ];
-
-            foreach ($possiblePaths as $path) {
-                if (Storage::exists($path)) {
-                    return $path;
-                }
-            }
-        }
-
-        if (!empty($material->file_path)) {
-            return 'public/materials/' . basename($material->file_path);
-        }
-
-        if (!empty($material->file_name)) {
-            return 'public/materials/' . $material->file_name;
-        }
-
-        return 'public/materials/unknown';
     }
 
     private function getFileUrl(Material $material): string
@@ -724,15 +661,6 @@ class MaterialController extends Controller
         return route('materials.download', ['material' => $material->id]);
     }
 
-    /**
-     * URL of the auto-generated PDF preview (Office files converted by
-     * AdminMaterialController -> OfficeToPdfConverter::convertToPreview).
-     * Returns null when no preview exists (e.g. PDFs, videos, YouTube, or
-     * uploads made before conversion was enabled).
-     *
-     * Ends in ".pdf" so MaterialView.jsx's regex `/\.pdf(\?|$)/i` matches
-     * and the page streams the preview through pdf.js.
-     */
     private function getPreviewUrl(Material $material): ?string
     {
         if (empty($material->preview_path)) {
@@ -741,18 +669,7 @@ class MaterialController extends Controller
         if (!Storage::disk('public')->exists($material->preview_path)) {
             return null;
         }
-        return route('materials.preview', ['material' => $material->id]) . '.pdf';
-    }
-
-    private function getPublicUrl(Material $material): ?string
-    {
-        $storagePath = $this->getStoragePath($material);
-
-        if (Storage::exists($storagePath)) {
-            return Storage::url($storagePath);
-        }
-
-        return null;
+        return route('materials.preview', ['material' => $material->id]);
     }
 
     public function getAllMaterials(Request $request)
@@ -805,7 +722,7 @@ class MaterialController extends Controller
         ]);
     }
 
-    private function getVideoContentType($fileName)
+    private function getMimeTypeForFile($fileName)
     {
         $extension = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
 
@@ -822,6 +739,9 @@ class MaterialController extends Controller
             'pdf'  => 'application/pdf',
             'doc'  => 'application/msword',
             'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            'xls'  => 'application/vnd.ms-excel',
+            'xlsx' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'ppt'  => 'application/vnd.ms-powerpoint',
             'pptx' => 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
             'txt'  => 'text/plain',
             'zip'  => 'application/zip',

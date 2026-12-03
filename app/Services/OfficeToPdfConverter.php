@@ -22,6 +22,20 @@ class OfficeToPdfConverter
     }
 
     /**
+     * Find LibreOffice binary if installed on the server.
+     */
+    private static function findBinary(): ?string
+    {
+        foreach (['soffice', 'libreoffice', '/usr/bin/soffice', '/usr/bin/libreoffice', '/usr/local/bin/soffice'] as $bin) {
+            $check = @shell_exec('command -v ' . escapeshellarg($bin) . ' 2>/dev/null');
+            if (!empty(trim((string) $check))) {
+                return trim((string) $check);
+            }
+        }
+        return null;
+    }
+
+    /**
      * Convert the stored file at $storagePath (relative to the 'public' disk)
      * into a PDF under storage/app/public/previews/.
      *
@@ -30,6 +44,13 @@ class OfficeToPdfConverter
     public static function convertToPreview(string $storagePath, string $originalFileName): ?string
     {
         if (!self::isConvertible($originalFileName)) {
+            return null;
+        }
+
+        $binary = self::findBinary();
+        if (!$binary) {
+            // LibreOffice is not installed on this server (e.g. shared hosting);
+            // the frontend renders .doc/.docx/.xlsx/.pptx directly in-browser.
             return null;
         }
 
@@ -49,12 +70,12 @@ class OfficeToPdfConverter
             }
         }
 
-        // Use a dedicated per-conversion profile so parallel uploads don't clash.
         $profile = $tmpDir . DIRECTORY_SEPARATOR . 'lo-' . bin2hex(random_bytes(6));
 
         $cmd = sprintf(
-            'soffice --headless --norestore -env:UserInstallation=file://%s '
+            '%s --headless --norestore -env:UserInstallation=file://%s '
             . '--convert-to pdf --outdir %s %s 2>&1',
+            escapeshellarg($binary),
             escapeshellarg($profile),
             escapeshellarg($outDir),
             escapeshellarg($absoluteIn)
@@ -62,11 +83,14 @@ class OfficeToPdfConverter
 
         exec($cmd, $output, $code);
 
-        // LibreOffice writes <basename>.pdf into --outdir
-        $base   = pathinfo($originalFileName, PATHINFO_FILENAME);
-        $pdfAbs = $outDir . DIRECTORY_SEPARATOR . $base . '.pdf';
+        // LibreOffice names the output PDF after the INPUT file's stem, not $originalFileName
+        $inputStem = pathinfo($absoluteIn, PATHINFO_FILENAME);
+        $pdfAbs    = $outDir . DIRECTORY_SEPARATOR . $inputStem . '.pdf';
 
-        if ($code !== 0 || !is_file($pdfAbs)) {
+        // Clean up temporary profile directory
+        self::removeDir($profile);
+
+        if ($code !== 0 || !is_file($pdfAbs) || filesize($pdfAbs) === 0) {
             Log::error('OfficeToPdf: conversion failed', [
                 'code'   => $code,
                 'output' => $output,
@@ -77,13 +101,20 @@ class OfficeToPdfConverter
             return null;
         }
 
-        // Collision-safe preview name
-        $previewName = preg_replace('/[^A-Za-z0-9_\-]/', '_', $base)
+        $pdfBytes = file_get_contents($pdfAbs);
+        @unlink($pdfAbs);
+
+        if ($pdfBytes === false || strncmp($pdfBytes, '%PDF-', 5) !== 0) {
+            Log::error('OfficeToPdf: generated output was not a valid PDF', ['input' => $absoluteIn]);
+            return null;
+        }
+
+        $origBase    = pathinfo($originalFileName, PATHINFO_FILENAME);
+        $previewName = preg_replace('/[^A-Za-z0-9_\-]/', '_', $origBase)
             . '-' . substr(md5($storagePath . microtime(true)), 0, 8) . '.pdf';
         $previewRel  = 'previews/' . $previewName;
 
-        Storage::disk('public')->put($previewRel, file_get_contents($pdfAbs));
-        @unlink($pdfAbs);
+        Storage::disk('public')->put($previewRel, $pdfBytes);
 
         return $previewRel;
     }
@@ -93,5 +124,19 @@ class OfficeToPdfConverter
         if ($previewPath && Storage::disk('public')->exists($previewPath)) {
             Storage::disk('public')->delete($previewPath);
         }
+    }
+
+    private static function removeDir(string $dir): void
+    {
+        if (!is_dir($dir)) return;
+        $items = @scandir($dir);
+        if (is_array($items)) {
+            foreach ($items as $item) {
+                if ($item === '.' || $item === '..') continue;
+                $path = $dir . DIRECTORY_SEPARATOR . $item;
+                is_dir($path) ? self::removeDir($path) : @unlink($path);
+            }
+        }
+        @rmdir($dir);
     }
 }
