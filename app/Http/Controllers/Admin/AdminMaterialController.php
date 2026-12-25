@@ -157,7 +157,7 @@ class AdminMaterialController extends Controller
             // Prefer raw file upload; else move pre-uploaded temp file into permanent storage
             if ($request->hasFile('file')) {
                 $file = $request->file('file');
-                $path = $file->store('materials', 'public');
+                $path = $file->storeAs('materials', $this->safeName($file->getClientOriginalName(), $file->hashName()), 'public');
                 $data['file_path'] = $path;
                 $data['file_name'] = $file->getClientOriginalName();
                 $data['file_size'] = $file->getSize();
@@ -165,7 +165,7 @@ class AdminMaterialController extends Controller
                 $tempPath = $request->input('file_path');
 
                 if (Storage::disk('public')->exists($tempPath)) {
-                    $permanentPath = 'materials/' . basename($tempPath);
+                    $permanentPath = 'materials/' . $this->safeName($request->input('file_name') ?: $tempPath, basename($tempPath));
                     Storage::disk('public')->move($tempPath, $permanentPath);
 
                     $data['file_path'] = $permanentPath;
@@ -321,7 +321,7 @@ class AdminMaterialController extends Controller
                 OfficeToPdfConverter::deletePreview($material->preview_path);
 
                 $file = $request->file('file');
-                $data['file_path']    = $file->store('materials', 'public');
+                $data['file_path']    = $file->storeAs('materials', $this->safeName($file->getClientOriginalName(), $file->hashName()), 'public');
                 $data['file_name']    = $file->getClientOriginalName();
                 $data['file_size']    = $file->getSize();
                 $data['preview_path'] = null; // will be regenerated
@@ -331,7 +331,7 @@ class AdminMaterialController extends Controller
                 if (Storage::disk('public')->exists($tempPath)) {
                     OfficeToPdfConverter::deletePreview($material->preview_path);
 
-                    $permanentPath = 'materials/' . basename($tempPath);
+                    $permanentPath = 'materials/' . $this->safeName($request->input('file_name') ?: $tempPath, basename($tempPath));
                     Storage::disk('public')->move($tempPath, $permanentPath);
 
                     $data['file_path']    = $permanentPath;
@@ -423,6 +423,19 @@ class AdminMaterialController extends Controller
     }
 
     /* ── Helpers ── */
+
+    /**
+     * Keep the uploaded file's real extension (only from an allowed list).
+     */
+    private function safeName(string $originalName, string $storedName): string
+    {
+        $allowed = ['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'txt', 'zip', 'mp4', 'avi', 'mov', 'wmv', 'flv'];
+        $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+
+        if (!in_array($ext, $allowed, true)) return $storedName;
+
+        return pathinfo($storedName, PATHINFO_FILENAME) . '.' . $ext;
+    }
 
     /**
      * Best-effort: generate a PDF preview for Office documents.
